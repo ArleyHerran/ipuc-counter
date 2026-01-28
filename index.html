@@ -623,6 +623,42 @@
             }
         }
 
+
+
+
+        // --- REGISTRO DEL SERVICE WORKER ---
+if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js')
+            .then(reg => {
+                // Si el Service Worker encuentra una actualización
+                reg.onupdatefound = () => {
+                    const installingWorker = reg.installing;
+                    installingWorker.onstatechange = () => {
+                        if (installingWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                            // Si hay cambios, avisa al usuario o recarga
+                            if(confirm("Nueva versión disponible. ¿Actualizar ahora?")) {
+                                window.location.reload();
+                            }
+                        }
+                    };
+                };
+            })
+            .catch(err => console.log('Error registrando SW:', err));
+    });
+}
+
+// --- DETECTAR CAMBIO DE CONEXIÓN ---
+window.addEventListener('online', () => {
+    document.body.style.filter = "none";
+    alert("¡Estás de nuevo en línea! Los datos se sincronizarán.");
+});
+
+window.addEventListener('offline', () => {
+    // Un toque visual para que el usuario sepa que está offline
+    document.body.style.filter = "grayscale(0.2)";
+});
+
     </script>
 </body>
 </html>
