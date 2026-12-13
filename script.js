@@ -396,7 +396,10 @@
   optSound.addEventListener('change', () => { settings.sound = optSound.checked; saveSettings(); if (settings.sound) playClick(); });
   optVibe.addEventListener('change', () => { settings.vibe = optVibe.checked; saveSettings(); if (settings.vibe && navigator.vibrate) navigator.vibrate(20); });
   $('#btnCheckUpdate').addEventListener('click', () => checkForUpdate(true));
-  $('#btnInstall').addEventListener('click', () => { closeSettings(); showInstallPrompt(); });
+  $('#btnInstall').addEventListener('click', async () => {
+    closeSettings();
+    if (await isInstalled()) showOpenInApp(); else showInstallPrompt();
+  });
 
   /* ===================== INSTALACIÓN (PWA) ===================== */
   const isStandalone = () =>
@@ -405,23 +408,43 @@
     matchMedia('(display-mode: minimal-ui)').matches ||
     navigator.standalone === true;
   const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isAndroid = /android/i.test(navigator.userAgent);
+
+  const setInstalled = v => { try { v ? localStorage.setItem(K_INST, '1') : localStorage.removeItem(K_INST); } catch {} };
+  const flagInstalled = () => { try { return localStorage.getItem(K_INST) === '1'; } catch { return false; } };
 
   let deferredPrompt = null;
-  let installModal = null;
+  let installModal = null;   // ventana "Instala la app"
+  let openModal = null;      // ventana "Abrir en la app"
 
   addEventListener('beforeinstallprompt', e => {
     e.preventDefault();
     deferredPrompt = e;
+    // Si el navegador ofrece instalar, es que NO está instalada
+    setInstalled(false);
+    if (openModal) { openModal.close(); openModal = null; showInstallPrompt(); }
   });
   addEventListener('appinstalled', () => {
-    try { localStorage.setItem(K_INST, '1'); } catch {}
+    setInstalled(true);
     deferredPrompt = null;
     if (installModal) { installModal.close(); installModal = null; }
     toast('✅ App instalada');
+    setTimeout(showOpenInApp, 1200);
   });
 
+  // ¿Está instalada? (API del navegador si existe + marca guardada)
+  async function isInstalled() {
+    try {
+      if (navigator.getInstalledRelatedApps) {
+        const apps = await navigator.getInstalledRelatedApps();
+        if (apps && apps.length) return true;
+      }
+    } catch {}
+    return flagInstalled();
+  }
+
   function showInstallPrompt() {
-    if (isStandalone() || installModal) return;
+    if (isStandalone() || installModal || openModal) return;
     installModal = modal({
       icon: '<img src="icons/icon-192.png" alt="">',
       title: 'Instala la app',
@@ -441,13 +464,9 @@
               return false;
             }
             const hint = $('.modal-hint', ov);
-            let already = false;
-            try { already = localStorage.getItem(K_INST) === '1'; } catch {}
             hint.innerHTML = isIOS
               ? 'En Safari toca <b>Compartir</b> <span style="font-size:1.1em">⬆️</span> y luego <b>“Agregar a pantalla de inicio”</b> ➕'
-              : already
-                ? 'La app ya está instalada en este teléfono. Ábrela desde tu <b>pantalla de inicio</b>.'
-                : 'Abre el menú <b>⋮</b> del navegador y toca <b>“Instalar aplicación”</b> o <b>“Agregar a pantalla principal”</b>.';
+              : 'Abre el menú <b>⋮</b> del navegador y toca <b>“Instalar aplicación”</b> o <b>“Agregar a pantalla principal”</b>.';
             hint.hidden = false;
             return false;
           },
@@ -457,19 +476,84 @@
     });
   }
 
+  // Ya instalada pero abierta en el navegador → ofrecer abrir la app
+  function showOpenInApp() {
+    if (isStandalone() || openModal) return;
+    if (installModal) { installModal.close(); installModal = null; }
+    openModal = modal({
+      icon: '<img src="icons/icon-192.png" alt="">',
+      title: 'Ya tienes la app instalada',
+      message: 'Ábrela en la aplicación: es más rápida y funciona <b>sin internet</b>.',
+      extra: '<p class="modal-hint" hidden></p>',
+      buttons: [
+        { label: '📲 Abrir app', primary: true, onClick: ({ ov }) => { openInApp(ov); return false; } },
+        { label: 'Seguir aquí', onClick: () => { openModal = null; } },
+      ],
+    });
+  }
+
+  function openInApp(ov) {
+    const hint = $('.modal-hint', ov);
+    const showHint = () => {
+      hint.innerHTML = isIOS
+        ? 'En iPhone toca el ícono <b>Conteo IPUC</b> en tu pantalla de inicio.'
+        : isAndroid
+          ? 'Si no se abrió: toca el menú <b>⋮</b> y elige <b>“Abrir en la app”</b>, o usa el ícono <b>Conteo IPUC</b> de tu pantalla de inicio.'
+          : 'Haz clic en el ícono <b>“Abrir en la aplicación”</b> ⧉ de la barra de direcciones, o ábrela desde tu escritorio / menú inicio.';
+      hint.hidden = false;
+    };
+    if (isIOS) { showHint(); return; }
+
+    const start = new URL('./', location.href);
+    let left = false;
+    const onHide = () => { if (document.visibilityState === 'hidden') left = true; };
+    document.addEventListener('visibilitychange', onHide);
+
+    if (isAndroid) {
+      // Android: el enlace se entrega a la app instalada (WebAPK)
+      location.href = `intent://${start.host}${start.pathname}#Intent;scheme=${start.protocol.replace(':', '')};action=android.intent.action.VIEW;category=android.intent.category.BROWSABLE;end`;
+    } else {
+      // Escritorio (Chrome/Edge): con launch_handler el enlace se abre en la app
+      window.open(start.href, '_blank', 'noopener');
+    }
+    setTimeout(() => {
+      document.removeEventListener('visibilitychange', onHide);
+      if (!left) showHint();
+      else { if (openModal) openModal.close(); openModal = null; }
+    }, 1600);
+  }
+
   /* ===================== SERVICE WORKER / ACTUALIZACIONES ===================== */
   let swReg = null;
   let updateRequested = false;
+  let updateWorker = null;
+  let updateModal = null;
   const updateToast = $('#updateToast');
 
+  function applyUpdate(btn) {
+    if (!updateWorker) return;
+    updateRequested = true;
+    if (btn) btn.textContent = 'Actualizando…';
+    $('#btnUpdateNow').textContent = 'Actualizando…';
+    updateWorker.postMessage({ type: 'SKIP_WAITING' });
+    setTimeout(() => location.reload(), 4000); // respaldo
+  }
+
+  // Ventana de "Nueva versión"
   function showUpdate(worker) {
-    updateToast.hidden = false;
-    $('#btnUpdateNow').onclick = () => {
-      updateRequested = true;
-      $('#btnUpdateNow').textContent = 'Actualizando…';
-      worker.postMessage({ type: 'SKIP_WAITING' });
-      setTimeout(() => location.reload(), 4000); // respaldo
-    };
+    if (updateWorker === worker && (updateModal || !updateToast.hidden)) return;
+    updateWorker = worker;
+    $('#btnUpdateNow').onclick = () => applyUpdate();
+    if (updateModal) return;
+    updateModal = modal({
+      icon: '✨',
+      title: 'Nueva versión disponible',
+      message: 'Hay mejoras listas. Actualizar toma un segundo y <b>no borra tu conteo</b>.',
+      buttons: [
+        { label: '🔄 Actualizar', primary: true, onClick: ({ btn }) => { applyUpdate(btn); return false; } },
+        { label: 'Después', onClick: () => { updateModal = null; updateToast.hidden = false; } },
+      ],
+    });
   }
 
   function watchReg(reg) {
@@ -487,8 +571,9 @@
     if (!swReg) { if (manual) toast('Actualizaciones no disponibles aquí'); return; }
     if (!navigator.onLine) { if (manual) toast('📴 Sin internet. Intenta luego.'); return; }
     swReg.update().then(() => {
+      if (swReg.waiting && navigator.serviceWorker.controller) { showUpdate(swReg.waiting); return; }
       if (!manual) return;
-      if (swReg.installing || swReg.waiting) toast('⬇️ Descargando nueva versión…');
+      if (swReg.installing) toast('⬇️ Descargando nueva versión…');
       else toast('✅ Ya tienes la última versión');
     }).catch(() => { if (manual) toast('No se pudo verificar'); });
   }
@@ -503,8 +588,9 @@
         swReg = reg;
         watchReg(reg);
         askVersion();
-        // Verificación en segundo plano
-        setInterval(() => checkForUpdate(false), 10 * 60 * 1000);
+        // Verificación en segundo plano: al abrir, cada 5 min, al volver a la app y al recuperar internet
+        checkForUpdate(false);
+        setInterval(() => checkForUpdate(false), 5 * 60 * 1000);
         document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(false); });
         addEventListener('online', () => checkForUpdate(false));
       })
@@ -526,6 +612,14 @@
   applyLogo();
   // Bloquea zoom con gestos en iOS
   document.addEventListener('gesturestart', e => e.preventDefault());
-  // Pide instalar cada vez que se abre en el navegador
-  if (!isStandalone()) setTimeout(showInstallPrompt, 400);
+
+  if (isStandalone()) {
+    setInstalled(true);   // se abrió como app: queda marcada como instalada
+  } else {
+    // En el navegador: si ya está instalada → "Abrir en la app"; si no → "Instalar"
+    setTimeout(async () => {
+      if (await isInstalled()) showOpenInApp();
+      else showInstallPrompt();
+    }, 400);
+  }
 })();

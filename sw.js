@@ -3,7 +3,7 @@
    IMPORTANTE: cada vez que cambies cualquier archivo de la app,
    sube VERSION (ej. 2.0.1). Así los usuarios verán "Actualizar".
    ========================================================= */
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const CACHE = 'conteo-ipuc-' + VERSION;
 
 const ASSETS = [
